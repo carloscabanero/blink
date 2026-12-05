@@ -2,13 +2,14 @@ import Combine
 import Foundation
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 import BlinkConfig
 import SSH
 
 // Blink's side of the portable `database` capability: dialogs and SSH tunnels.
-// The API, the MySQL client and saved connections are the platform-neutral
+// The API, the MySQL, PostgreSQL and SQLite clients and saved connections are the platform-neutral
 // Database/*.swift files, shared verbatim with Wink.
 
 @MainActor final class PluginDatabase: DatabaseHostUI {
@@ -84,11 +85,11 @@ import SSH
     guard presenter != nil else { return nil }
     return await withCheckedContinuation { continuation in
       let alert = UIAlertController(title: "Import Connection from URL",
-        message: problem ?? "Paste a MySQL or MariaDB URL, for example mysql://user:password@host:3306/database. TablePlus mysql+ssh:// URLs work too. Add ?ssh=alias to go through one of your Blink hosts.",
+        message: problem ?? "Paste a MySQL, MariaDB or PostgreSQL URL, for example mysql://user:password@host:3306/database or postgres://user:password@host:5432/database, or sqlite:~/Documents/file.db. TablePlus mysql+ssh:// and postgres+ssh:// URLs work too. Add ?ssh=alias to go through one of your Blink hosts.",
         preferredStyle: .alert)
       alert.addTextField { field in
         field.text = prefill
-        field.placeholder = "mysql://user:password@host:3306/database"
+        field.placeholder = "postgres://user:password@host:5432/database"
         field.autocapitalizationType = .none
         field.autocorrectionType = .no
         field.keyboardType = .URL
@@ -143,6 +144,10 @@ private struct DatabaseConnectionForm: View {
   @State private var port: String
   @State private var url = ""
   @State private var urlNote = ""
+  @State private var choosingFile = false
+  @State private var naming = false
+  @State private var newName = ""
+  @State private var fileNote = ""
 
   init(draft: DatabaseConnection, password: String, hasSavedPassword: Bool, title: String, problem: String?,
        sshHosts: [DatabaseSSHHost], finish: @escaping ((connection: DatabaseConnection, password: String)?) -> Void) {
@@ -157,6 +162,17 @@ private struct DatabaseConnectionForm: View {
   }
 
   private static let environmentNames = ["None", "Local", "Development", "Testing", "Staging", "Production"]
+  private static let kindNames = ["MySQL / MariaDB", "PostgreSQL", "SQLite"]
+
+  private var isSQLite: Bool { draft.kind == "sqlite" }
+
+  /// Changing the type moves the port to the new type's default unless it was edited.
+  private var kind: Binding<String> {
+    Binding(get: { draft.kind }, set: { new in
+      if port == String(DatabaseConnection.defaultPort(draft.kind)) { port = String(DatabaseConnection.defaultPort(new)) }
+      draft.kind = new
+    })
+  }
 
   var body: some View {
     Form {
@@ -164,36 +180,65 @@ private struct DatabaseConnectionForm: View {
         Section { Text(problem).foregroundColor(.red) }
       }
       Section(footer: Text(urlNote)) {
-        TextField("Paste mysql://user:password@host/db to fill in", text: $url)
+        TextField("Paste mysql://, postgres:// or sqlite: URL to fill in", text: $url)
           .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
           .onChange(of: url) { fill(from: $0) }
       }
       Section(header: Text("Connection")) {
+        Picker("Type", selection: kind) {
+          ForEach(Array(DatabaseConnection.kinds.enumerated()), id: \.offset) { index, value in
+            Text(Self.kindNames[index]).tag(value)
+          }
+        }
         row("Name") { TextField("Optional", text: $draft.name) }
         Picker("Environment", selection: $draft.environment) {
           ForEach(Array(DatabaseConnection.environments.enumerated()), id: \.offset) { index, value in
             Text(Self.environmentNames[index]).tag(value)
           }
         }
-        row("Host") { TextField("127.0.0.1", text: $draft.host).keyboardType(.URL) }
-        row("Port") { TextField("3306", text: $port).keyboardType(.numberPad) }
-        row("User") { TextField("Required", text: $draft.user) }
-        row("Password") { SecureField(hasSavedPassword ? "Saved — leave blank to keep" : "None", text: $password) }
-        row("Database") { TextField("Optional", text: $draft.database) }
+        if !isSQLite {
+          row("Host") { TextField("127.0.0.1", text: $draft.host).keyboardType(.URL) }
+          row("Port") { TextField(String(DatabaseConnection.defaultPort(draft.kind)), text: $port).keyboardType(.numberPad) }
+          row("User") { TextField("Required", text: $draft.user) }
+          row("Password") { SecureField(hasSavedPassword ? "Saved — leave blank to keep" : "None", text: $password) }
+          row("Database") { TextField("Optional", text: $draft.database) }
+        }
       }
-      Section(header: Text("Over SSH"), footer: Text("With SSH, Host is as seen from the SSH server, usually 127.0.0.1. Tunnels use your Blink keys.")) {
-        HStack {
-          TextField("None — connect directly", text: $draft.ssh).textInputAutocapitalization(.never).autocorrectionDisabled()
-          Menu {
-            Button("None") { draft.ssh = "" }
-            ForEach(sshHosts, id: \.alias) { host in Button(host.alias) { draft.ssh = host.alias } }
-          } label: { Image(systemName: "chevron.up.chevron.down") }
+      if isSQLite {
+        Section(header: Text("File"), footer: Text(fileNote.isEmpty ? "Databases live in Blink's Documents folder, which the Files app shows under Blink. Files chosen elsewhere are copied into Documents/Databases." : fileNote)) {
+          TextField("~/Documents/Databases/file.db", text: $draft.database)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+          Button("Choose File…") { choosingFile = true }
+          Button("New Database…") { newName = ""; naming = true }
+        }
+      } else {
+        Section(header: Text("Over SSH"), footer: Text("With SSH, Host is as seen from the SSH server, usually 127.0.0.1. Tunnels use your Blink keys.")) {
+          HStack {
+            TextField("None — connect directly", text: $draft.ssh).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Menu {
+              Button("None") { draft.ssh = "" }
+              ForEach(sshHosts, id: \.alias) { host in Button(host.alias) { draft.ssh = host.alias } }
+            } label: { Image(systemName: "chevron.up.chevron.down") }
+          }
         }
       }
       Section {
         Toggle("Read-only", isOn: $draft.readOnly)
-        Toggle("Require SSL/TLS", isOn: $draft.ssl)
+        if !isSQLite { Toggle("Require SSL/TLS", isOn: $draft.ssl) }
       }
+    }
+    .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.item]) { result in
+      switch result {
+      case .success(let url): useFile(url)
+      case .failure(let error): fileNote = error.localizedDescription
+      }
+    }
+    .alert("New SQLite Database", isPresented: $naming) {
+      TextField("Name", text: $newName).textInputAutocapitalization(.never).autocorrectionDisabled()
+      Button("Cancel", role: .cancel) {}
+      Button("Create") { createFile(named: newName) }
+    } message: {
+      Text("Creates an empty database in Blink's Documents/Databases folder.")
     }
     .navigationTitle(title)
     .navigationBarTitleDisplayMode(.inline)
@@ -208,6 +253,7 @@ private struct DatabaseConnectionForm: View {
           c.user = c.user.trimmingCharacters(in: .whitespacesAndNewlines)
           c.database = c.database.trimmingCharacters(in: .whitespacesAndNewlines)
           c.ssh = c.ssh.trimmingCharacters(in: .whitespacesAndNewlines)
+          if c.kind == "sqlite" { c.ssh = ""; c.ssl = false }
           finish((c, password))
         }
       }
@@ -220,6 +266,69 @@ private struct DatabaseConnectionForm: View {
         .multilineTextAlignment(.trailing)
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
+    }
+  }
+
+  // MARK: SQLite files
+
+  private static var documents: URL {
+    FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].resolvingSymlinksInPath()
+  }
+
+  /// A path the bridge can open on every launch: the app container's path
+  /// changes between installs and updates, so files are kept under ~/.
+  private static func homeRelative(_ url: URL) -> String {
+    let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
+    let path = url.resolvingSymlinksInPath().path
+    return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+  }
+
+  /// Files inside Blink's Documents are used in place; others can only be read
+  /// while the picker's permission lasts, so they're copied in.
+  private func useFile(_ picked: URL) {
+    let inside = picked.resolvingSymlinksInPath().path.hasPrefix(Self.documents.path + "/")
+    if inside {
+      draft.database = Self.homeRelative(picked)
+      fileNote = ""
+      return
+    }
+    let scoped = picked.startAccessingSecurityScopedResource()
+    defer { if scoped { picked.stopAccessingSecurityScopedResource() } }
+    do {
+      let folder = Self.documents.appendingPathComponent("Databases", isDirectory: true)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      let base = picked.deletingPathExtension().lastPathComponent, ext = picked.pathExtension
+      var target = folder.appendingPathComponent(picked.lastPathComponent)
+      var n = 2
+      while FileManager.default.fileExists(atPath: target.path) {
+        target = folder.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)"); n += 1
+      }
+      try FileManager.default.copyItem(at: picked, to: target)
+      draft.database = Self.homeRelative(target)
+      if draft.name.isEmpty { draft.name = base }
+      fileNote = "Copied into Blink's Documents/Databases as \(target.lastPathComponent). Changes stay in that copy."
+    } catch {
+      fileNote = "Couldn't copy \(picked.lastPathComponent): \(error.localizedDescription)"
+    }
+  }
+
+  /// Creates an empty file (SQLite fills it on first write); never replaces one.
+  private func createFile(named name: String) {
+    var file = name.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/", with: "-")
+    guard !file.isEmpty, !file.hasPrefix(".") else { fileNote = "Enter a name for the database."; return }
+    if (file as NSString).pathExtension.isEmpty { file += ".db" }
+    do {
+      let folder = Self.documents.appendingPathComponent("Databases", isDirectory: true)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      let target = folder.appendingPathComponent(file)
+      guard FileManager.default.createFile(atPath: target.path, contents: nil, attributes: nil) || FileManager.default.fileExists(atPath: target.path) else {
+        fileNote = "Couldn't create \(file)."; return
+      }
+      draft.database = Self.homeRelative(target)
+      if draft.name.isEmpty { draft.name = (file as NSString).deletingPathExtension }
+      fileNote = "Using Documents/Databases/\(file)."
+    } catch {
+      fileNote = error.localizedDescription
     }
   }
 

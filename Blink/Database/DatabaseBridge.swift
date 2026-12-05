@@ -2,8 +2,10 @@ import Foundation
 import Security
 
 // The `blink.database` API for one app tab, shared by Wink (macOS) and Blink
-// (iOS). Platform-neutral: keep this file identical in both hosts. Each host
-// supplies dialogs (DatabaseHostUI) and SSH tunnels (DatabaseTunnel).
+// (iOS): MySQL/MariaDB (MySQLClient.swift), PostgreSQL (PostgresClient.swift)
+// and SQLite (SQLiteClient.swift). Platform-neutral: keep these files
+// identical in both hosts. Each host supplies dialogs (DatabaseHostUI) and
+// SSH tunnels (DatabaseTunnel).
 //
 // Connections are edited in native dialogs and passwords live in the
 // Keychain; neither reaches the app's web view. An app sees only the
@@ -37,6 +39,7 @@ struct DatabaseHostEnvironment {
   var sshHosts: () -> [DatabaseSSHHost]
   /// Opens an SSH connection to an alias or user@host[:port].
   var openTunnel: (_ destination: String) async throws -> DatabaseTunnel
+  var localSocketFallback: String? = nil
 }
 
 struct DatabaseFailure: LocalizedError {
@@ -98,7 +101,7 @@ struct DatabaseFailure: LocalizedError {
       return environment.sshHosts().map(\.alias)
     case "database.edit":
       let existing = try (args["id"] as? String).map(connection)
-      guard let saved = try await edit(existing, password: nil, title: existing == nil ? "New MySQL Connection" : "Edit Connection") else { return NSNull() }
+      guard let saved = try await edit(existing, password: nil, title: existing == nil ? "New Connection" : "Edit Connection") else { return NSNull() }
       return saved.json(hasPassword: keychain.has(saved.id))
     case "database.importURL":
       guard let saved = try await importURL(ui) else { return NSNull() }
@@ -129,7 +132,7 @@ struct DatabaseFailure: LocalizedError {
       return try await open(connection(args["id"] as? String ?? ""))
     case "database.connect":
       // v0.2 API: pick a connection in a dialog and open it.
-      guard let picked = try await edit(nil, password: nil, title: "Connect to MySQL") else { return false }
+      guard let picked = try await edit(nil, password: nil, title: "Connect to a Database") else { return false }
       _ = try await open(picked)
       return true
     case "database.status":
@@ -269,7 +272,8 @@ struct DatabaseFailure: LocalizedError {
       tunnel = nil
       tunnel = try await environment.openTunnel(c.ssh)
     }
-    let endpoint = DatabaseSession.Endpoint(connection: c, password: password, tunnel: tunnel)
+    let endpoint = DatabaseSession.Endpoint(connection: c, password: password, tunnel: tunnel,
+                                            localSocketFallback: environment.localSocketFallback)
     let info = try await session.connect(endpoint, database: database)
     guard !closed else { session.closeClient(); throw DatabaseFailure("This app tab has closed.") }
     currentDatabase = info.database
@@ -307,7 +311,64 @@ struct DatabaseFailure: LocalizedError {
   }
 }
 
-// MARK: - Session (one MySQL connection, on its own queue)
+// MARK: - Clients
+
+/// One database session (MySQL, PostgreSQL or SQLite), used from one serial
+/// queue; close() may come from another thread.
+protocol DatabaseClient: AnyObject {
+  var serverVersion: String { get }
+  /// The server's id for the session (MySQL thread, PostgreSQL backend pid).
+  var sessionID: Int { get }
+  /// One statement (PostgreSQL and SQLite: possibly several) as the reply an app sees.
+  func run(_ sql: String, params: [Any], maxRows: Int, maxCell: Int) throws -> [String: Any]
+  /// The selected database: MySQL's DATABASE(), PostgreSQL's current_database(), SQLite's main.
+  func currentDatabase() throws -> String
+  func close()
+}
+
+extension DatabaseClient {
+  func run(_ sql: String, params: [Any] = []) throws -> [String: Any] { try run(sql, params: params, maxRows: 1000, maxCell: 65536) }
+}
+
+private func reply(columns: [[String: Any]], rows: [[Any]], truncated: Bool, affected: Int, insertID: String?) -> [String: Any] {
+  columns.isEmpty
+    ? ["columns": [Any](), "rows": [Any](), "truncated": false, "affected": affected, "insertId": insertID ?? NSNull()]
+    : ["columns": columns, "rows": rows, "truncated": truncated]
+}
+
+extension MySQLClient: DatabaseClient {
+  var sessionID: Int { Int(connectionID) }
+  func run(_ sql: String, params: [Any], maxRows: Int, maxCell: Int) throws -> [String: Any] {
+    let r = try query(try bind(sql, params), maxRows: maxRows, maxCell: maxCell)
+    return reply(columns: r.columns.map { ["name": $0.name, "table": $0.table, "type": Self.typeName($0.type), "length": $0.length, "flags": Self.flagNames($0.flags)] },
+                 rows: r.rows, truncated: r.truncated, affected: Int(r.affected), insertID: r.insertID == 0 ? nil : String(r.insertID))
+  }
+  func currentDatabase() throws -> String { try query("SELECT DATABASE()").rows.first?.first as? String ?? "" }
+}
+
+extension PostgresClient: DatabaseClient {
+  var sessionID: Int { Int(processID) }
+  func run(_ sql: String, params: [Any], maxRows: Int, maxCell: Int) throws -> [String: Any] {
+    let r = try query(try bind(sql, params), maxRows: maxRows, maxCell: maxCell)
+    let tables = tableNames(r.columns)
+    return reply(columns: r.columns.enumerated().map { i, c in
+                   ["name": c.name, "table": tables[i], "type": Self.typeName(c.typeOID), "length": Int(c.typeModifier), "flags": [String]()] },
+                 rows: r.rows, truncated: r.truncated, affected: r.affected, insertID: nil)
+  }
+  func currentDatabase() throws -> String { try query("SELECT current_database()").rows.first?.first as? String ?? "" }
+}
+
+extension SQLiteClient: DatabaseClient {
+  var sessionID: Int { 0 }
+  func run(_ sql: String, params: [Any], maxRows: Int, maxCell: Int) throws -> [String: Any] {
+    let r = try query(sql, params: params, maxRows: maxRows, maxCell: maxCell)
+    return reply(columns: r.columns.map { ["name": $0.name, "table": $0.table, "type": $0.type, "length": 0, "flags": [String]()] },
+                 rows: r.rows, truncated: r.truncated, affected: r.affected, insertID: r.insertID.map(String.init))
+  }
+  func currentDatabase() throws -> String { "main" }
+}
+
+// MARK: - Session (one database connection, on its own queue)
 
 final class DatabaseSession: @unchecked Sendable {
   struct Endpoint: @unchecked Sendable {
@@ -315,9 +376,55 @@ final class DatabaseSession: @unchecked Sendable {
     let password: String
     let tunnel: DatabaseTunnel?
 
-    func transport(timeout: TimeInterval = 15) throws -> MySQLTransport {
+    var localSocketFallback: String? = nil
+
+    func openTransport() throws -> (stream: MySQLTransport, socketPath: String?) {
+      do {
+        return (try transport(), nil)
+      } catch {
+        guard tunnel == nil, connection.kind == "mysql", connection.ssh.isEmpty, connection.port == 3306,
+              ["localhost", "127.0.0.1", "::1"].contains(connection.host.lowercased()),
+              let path = localSocketFallback else { throw error }
+        do {
+          return (try SocketTransport(unixPath: path), path)
+        } catch let socketError {
+          throw DatabaseFailure("\(error.localizedDescription) Socket fallback: \(socketError.localizedDescription)")
+        }
+      }
+    }
+
+    func transport(socketPath: String? = nil, timeout: TimeInterval = 15) throws -> MySQLTransport {
+      if let socketPath { return try SocketTransport(unixPath: socketPath) }
       if let tunnel { return try tunnel.openStream(host: connection.host, port: connection.port) }
       return try SocketTransport(host: connection.host, port: connection.port, timeout: timeout)
+    }
+
+    /// Signs in and prepares the session (read-only mode). Blocks.
+    func makeClient(database: String) throws -> (client: DatabaseClient, socketPath: String?) {
+      let c = connection
+      switch c.kind {
+      case "sqlite":
+        return (try SQLiteClient(path: c.database, readOnly: c.readOnly), nil)
+      case "postgres":
+        func signIn(_ name: String) throws -> PostgresClient {
+          try PostgresClient(transport: transport(),
+                             options: PostgresConnectOptions(host: c.host, user: c.user, password: password, database: name, ssl: c.ssl))
+        }
+        let client: PostgresClient
+        do { client = try signIn(database) }
+        catch let error as PostgresError where database.isEmpty && error.code == "3D000" {
+          client = try signIn("postgres")   // no database named after the user: use the default one
+        }
+        if c.readOnly { _ = try client.query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY") }
+        return (client, nil)
+      default:
+        let (stream, socketPath) = try openTransport()
+        let client = try MySQLClient(transport: stream,
+                                     options: MySQLConnectOptions(host: c.host, user: c.user, password: password, database: database, ssl: c.ssl,
+                                                                 localSocket: socketPath != nil))
+        if c.readOnly { _ = try client.query("SET SESSION TRANSACTION READ ONLY") }
+        return (client, socketPath)
+      }
     }
   }
 
@@ -325,15 +432,15 @@ final class DatabaseSession: @unchecked Sendable {
 
   private let queue = DispatchQueue(label: "database.session")
   private let lock = NSLock()
-  private var client: MySQLClient?
-  private var endpoint: Endpoint?
+  private var client: DatabaseClient?
+  private var endpoint: (connection: Endpoint, socketPath: String?)?
   private var running = false
 
   var isConnected: Bool { lock.withLock { client != nil } }
   var isRunning: Bool { lock.withLock { running } }
 
   func closeClient() {
-    let old = lock.withLock { () -> MySQLClient? in defer { client = nil }; return client }
+    let old = lock.withLock { () -> DatabaseClient? in defer { client = nil }; return client }
     old?.close()
   }
 
@@ -346,13 +453,10 @@ final class DatabaseSession: @unchecked Sendable {
   func connect(_ endpoint: Endpoint, database: String) async throws -> Info {
     try await onQueue { [self] in
       closeClient()
-      let c = endpoint.connection
-      let client = try MySQLClient(transport: endpoint.transport(),
-                                   options: MySQLConnectOptions(host: c.host, user: c.user, password: endpoint.password, database: database, ssl: c.ssl))
-      if c.readOnly { _ = try client.query("SET SESSION TRANSACTION READ ONLY") }
-      let current = try client.query("SELECT DATABASE()").rows.first?.first as? String ?? ""
-      lock.withLock { self.client = client; self.endpoint = endpoint }
-      return Info(version: client.serverVersion, thread: Int(client.connectionID), database: current)
+      let (client, socketPath) = try endpoint.makeClient(database: database)
+      let current = try client.currentDatabase()
+      lock.withLock { self.client = client; self.endpoint = (endpoint, socketPath) }
+      return Info(version: client.serverVersion, thread: client.sessionID, database: current)
     }
   }
 
@@ -374,38 +478,53 @@ final class DatabaseSession: @unchecked Sendable {
     }
   }
 
-  private func current() throws -> MySQLClient {
+  private func current() throws -> DatabaseClient {
     guard let client = lock.withLock({ client }) else { throw MySQLError.closed }
     return client
   }
 
-  private static let liftReadOnly = try! NSRegularExpression(
-    pattern: #"^\s*(/\*.*?\*/\s*)*SET\b[^;]*\b(TRANSACTION|transaction_read_only|tx_read_only)\b"#,
-    options: [.caseInsensitive, .dotMatchesLineSeparators])
+  private static func pattern(_ p: String) -> NSRegularExpression {
+    try! NSRegularExpression(pattern: p, options: [.caseInsensitive, .dotMatchesLineSeparators])
+  }
 
-  private func guardReadOnly(_ sql: String, _ readOnly: Bool) throws {
-    if readOnly, Self.liftReadOnly.firstMatch(in: sql, range: NSRange(sql.startIndex..., in: sql)) != nil {
+  private static let liftReadOnly = pattern(#"^\s*(/\*.*?\*/\s*)*SET\b[^;]*\b(TRANSACTION|transaction_read_only|tx_read_only)\b"#)
+  /// PostgreSQL runs every statement in a simple query, and functions can
+  /// change settings, so refuse anything that mentions how to lift read-only.
+  private static let liftReadOnlyPostgres = pattern(#"read_only|\b(read\s+write|characteristics|set_config|reset|discard)\b"#)
+  private static let useStatement = pattern(#"^\s*use\s+("(?:[^"]|"")+"|`(?:[^`]|``)+`|[^\s;"`]+)\s*;?\s*$"#)
+
+  private func guardReadOnly(_ sql: String, _ readOnly: Bool, kind: String) throws {
+    guard readOnly else { return }
+    let rule = kind == "postgres" ? Self.liftReadOnlyPostgres : kind == "mysql" ? Self.liftReadOnly : nil
+    if let rule, rule.firstMatch(in: sql, range: NSRange(sql.startIndex..., in: sql)) != nil {
       throw DatabaseFailure("This connection is read-only.")
     }
   }
 
   func query(_ sql: String, params: [Any], maxRows: Int, maxCell: Int, readOnly: Bool) throws -> [String: Any] {
-    try guardReadOnly(sql, readOnly)
     let client = try current()
+    let kind = lock.withLock { endpoint?.connection.connection.kind } ?? "mysql"
     let started = Date()
-    let result = try client.query(try client.bind(sql, params), maxRows: maxRows, maxCell: maxCell)
-    let elapsed = Date().timeIntervalSince(started) * 1000
-    var reply: [String: Any]
-    if result.columns.isEmpty {
-      reply = ["columns": [Any](), "rows": [Any](), "truncated": false, "affected": result.affected,
-               "insertId": result.insertID == 0 ? NSNull() : String(result.insertID), "elapsed": elapsed]
-    } else {
-      reply = ["columns": result.columns.map { c -> [String: Any] in
-                 ["name": c.name, "table": c.table, "type": MySQLClient.typeName(c.type), "length": c.length, "flags": MySQLClient.flagNames(c.flags)] },
-               "rows": result.rows, "truncated": result.truncated, "elapsed": elapsed]
+    if kind != "mysql", let match = Self.useStatement.firstMatch(in: sql, range: NSRange(sql.startIndex..., in: sql)),
+       let range = Range(match.range(at: 1), in: sql) {
+      // PostgreSQL selects a database when signing in, so USE opens a new session.
+      guard kind == "postgres", let endpoint = lock.withLock({ endpoint }) else {
+        throw DatabaseFailure("A SQLite connection has one database, main.")
+      }
+      var name = String(sql[range])
+      if let q = name.first, q == "\"" || q == "`" { name = String(name.dropFirst().dropLast()).replacingOccurrences(of: String(q) + String(q), with: String(q)) }
+      let (next, _) = try endpoint.connection.makeClient(database: name)
+      let selected = try next.currentDatabase()
+      lock.withLock { self.client = next }
+      client.close()
+      return ["columns": [Any](), "rows": [Any](), "truncated": false, "affected": 0, "insertId": NSNull(),
+              "elapsed": Date().timeIntervalSince(started) * 1000, "_database": selected]
     }
-    if sql.range(of: #"^\s*use\s"#, options: [.regularExpression, .caseInsensitive]) != nil {
-      reply["_database"] = (try? client.query("SELECT DATABASE()"))?.rows.first?.first as? String ?? ""
+    try guardReadOnly(sql, readOnly, kind: kind)
+    var reply = try client.run(sql, params: params, maxRows: maxRows, maxCell: maxCell)
+    reply["elapsed"] = Date().timeIntervalSince(started) * 1000
+    if kind == "mysql", sql.range(of: #"^\s*use\s"#, options: [.regularExpression, .caseInsensitive]) != nil {
+      reply["_database"] = (try? client.currentDatabase()) ?? ""
     }
     return reply
   }
@@ -413,48 +532,60 @@ final class DatabaseSession: @unchecked Sendable {
   /// All statements in one transaction, or none.
   func execute(_ statements: [(sql: String, params: [Any])], readOnly: Bool) throws -> [String: Any] {
     let client = try current()
+    let kind = lock.withLock { endpoint?.connection.connection.kind } ?? "mysql"
     if statements.isEmpty { return ["affected": [Int]()] }
-    _ = try client.query("START TRANSACTION")
+    _ = try client.run(kind == "mysql" ? "START TRANSACTION" : "BEGIN")
     var affected: [Int] = []
-    var insertID: UInt64 = 0
+    var insertID: Any = NSNull()
     for (index, statement) in statements.enumerated() {
       do {
-        try guardReadOnly(statement.sql, readOnly)
-        let result = try client.query(try client.bind(statement.sql, statement.params), maxRows: 0)
-        affected.append(Int(result.affected))
-        if result.insertID != 0 { insertID = result.insertID }
+        try guardReadOnly(statement.sql, readOnly, kind: kind)
+        let result = try client.run(statement.sql, params: statement.params, maxRows: 0, maxCell: 256)
+        affected.append(result["affected"] as? Int ?? 0)
+        if let id = result["insertId"] as? String { insertID = id }
       } catch {
-        _ = try? client.query("ROLLBACK")
+        _ = try? client.run("ROLLBACK")
         if case MySQLError.closed = error { throw error }
         if case MySQLError.io = error { throw error }
         throw DatabaseFailure("Statement \(index + 1): \(error.localizedDescription)")
       }
     }
-    _ = try client.query("COMMIT")
-    return ["affected": affected, "insertId": insertID == 0 ? NSNull() : String(insertID)]
+    _ = try client.run("COMMIT")
+    return ["affected": affected, "insertId": insertID]
   }
 
-  /// KILL QUERY from a second connection. Called while the queue is busy.
+  /// Stops the running statement: MySQL's KILL QUERY or PostgreSQL's cancel
+  /// request from a second connection, SQLite's interrupt. Called while the
+  /// queue is busy.
   func killRunningQuery() async -> Bool {
-    guard let (endpoint, thread) = lock.withLock({ () -> (Endpoint, UInt32)? in
+    guard let (endpoint, socketPath, client) = lock.withLock({ () -> (Endpoint, String?, DatabaseClient)? in
       guard let endpoint, let client else { return nil }
-      return (endpoint, client.connectionID)
+      return (endpoint.connection, endpoint.socketPath, client)
     }) else { return false }
+    if let sqlite = client as? SQLiteClient { sqlite.interrupt(); return true }
+    let postgres = (client as? PostgresClient).map { (processID: $0.processID, secretKey: $0.secretKey) }
+    let thread = client.sessionID
     return await withCheckedContinuation { continuation in
       DispatchQueue.global().async {
-        var killer: MySQLClient?
-        let timer = DispatchWorkItem { killer?.close() }
+        var stream: MySQLTransport?
+        let timer = DispatchWorkItem { stream?.close() }
         DispatchQueue.global().asyncAfter(deadline: .now() + 6, execute: timer)
         defer { timer.cancel() }
         do {
-          let c = endpoint.connection
-          killer = try MySQLClient(transport: endpoint.transport(timeout: 5),
-                                   options: MySQLConnectOptions(host: c.host, user: c.user, password: endpoint.password, database: "", ssl: c.ssl))
-          _ = try killer!.query("KILL QUERY \(thread)")
-          killer!.quit()
+          stream = try endpoint.transport(socketPath: socketPath, timeout: 5)
+          if let postgres {
+            try PostgresClient.cancel(over: stream!, processID: postgres.processID, secretKey: postgres.secretKey)
+          } else {
+            let c = endpoint.connection
+            let killer = try MySQLClient(transport: stream!,
+                                         options: MySQLConnectOptions(host: c.host, user: c.user, password: endpoint.password, database: "", ssl: c.ssl,
+                                                                     localSocket: socketPath != nil))
+            _ = try killer.query("KILL QUERY \(thread)")
+            killer.quit()
+          }
           continuation.resume(returning: true)
         } catch {
-          killer?.close()
+          stream?.close()
           continuation.resume(returning: false)
         }
       }

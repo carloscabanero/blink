@@ -22,7 +22,7 @@ struct PluginAppsView: View {
 
   private static let featured = [
     Featured(id: "org.blink.database", name: "Database Workbench",
-             summary: "MySQL and MariaDB client: browse, edit, run SQL, SSH through your hosts.",
+             summary: "MySQL, MariaDB, PostgreSQL and SQLite client: browse, edit, run SQL, SSH through your hosts.",
              repository: "https://github.com/myneid/wink-database", unavailable: nil),
   ]
 

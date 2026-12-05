@@ -1,15 +1,19 @@
 import Foundation
 
-/// A saved MySQL connection. The password is not part of it: Wink keeps
-/// passwords in the Keychain and never hands them to an app's web view.
+/// A saved MySQL, PostgreSQL or SQLite connection. The password is not part
+/// of it: Wink keeps passwords in the Keychain and never hands them to an
+/// app's web view.
 struct DatabaseConnection: Codable, Equatable {
   var id = UUID().uuidString
+  /// mysql (also MariaDB), postgres or sqlite.
+  var kind = "mysql"
   /// The app (manifest id) that saved it. Apps only see their own connections.
   var owner = ""
   var name = ""
   var host = "127.0.0.1"
   var port = 3306
   var user = ""
+  /// The database to select. For SQLite, the file's full path.
   var database = ""
   /// A Wink/Blink host alias, or user@host[:port]. Empty connects directly.
   var ssh = ""
@@ -22,6 +26,12 @@ struct DatabaseConnection: Codable, Equatable {
   var lastUsed: Date?
 
   static let environments = ["", "local", "development", "testing", "staging", "production"]
+  static let kinds = ["mysql", "postgres", "sqlite"]
+
+  static func defaultPort(_ kind: String) -> Int { kind == "postgres" ? 5432 : 3306 }
+
+  /// MySQL, PostgreSQL or SQLite, for titles and messages.
+  var kindName: String { ["postgres": "PostgreSQL", "sqlite": "SQLite"][kind] ?? "MySQL" }
 
   init() {}
 
@@ -29,9 +39,10 @@ struct DatabaseConnection: Codable, Equatable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
     owner = try c.decodeIfPresent(String.self, forKey: .owner) ?? ""
+    kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "mysql"
     name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
     host = try c.decodeIfPresent(String.self, forKey: .host) ?? "127.0.0.1"
-    port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 3306
+    port = try c.decodeIfPresent(Int.self, forKey: .port) ?? Self.defaultPort(kind)
     user = try c.decodeIfPresent(String.self, forKey: .user) ?? ""
     database = try c.decodeIfPresent(String.self, forKey: .database) ?? ""
     ssh = try c.decodeIfPresent(String.self, forKey: .ssh) ?? ""
@@ -44,6 +55,7 @@ struct DatabaseConnection: Codable, Equatable {
 
   var title: String {
     if !name.isEmpty { return name }
+    if kind == "sqlite" { return (database as NSString).lastPathComponent }
     let place = ssh.isEmpty ? host : ssh
     return database.isEmpty ? "\(user)@\(place)" : "\(database) on \(place)"
   }
@@ -51,18 +63,27 @@ struct DatabaseConnection: Codable, Equatable {
   /// Why this connection can't be used, or nil.
   var problem: String? {
     func unsafe(_ s: String) -> Bool { s.hasPrefix("-") || s.contains(where: { $0.isWhitespace || $0 == "\0" }) }
+    if !Self.kinds.contains(kind) { return "Unknown database type \(kind)." }
+    if !Self.environments.contains(environment) { return "Unknown environment." }
+    if kind == "sqlite" {
+      if database.isEmpty { return "Choose a SQLite database file." }
+      if !(database.hasPrefix("/") || database.hasPrefix("~/")) || database.contains(where: { $0 == "\0" || $0.isNewline }) {
+        return "Enter the database file's full path."
+      }
+      if !ssh.isEmpty { return "SQLite opens a file on this device, so it can't go over SSH." }
+      return nil
+    }
     if user.isEmpty { return "Enter a user." }
     if host.isEmpty || unsafe(host) { return "Enter a host name without spaces." }
     if !(1...65535).contains(port) { return "Enter a port from 1 to 65535." }
     if database.contains(where: { $0 == ";" || $0.isNewline || $0 == "\0" }) { return "The database name can't contain ; or line breaks." }
     if !ssh.isEmpty && (unsafe(ssh) || DatabaseURL.sshDestination(ssh) == nil) { return "Enter an SSH host alias or user@host[:port]." }
-    if !Self.environments.contains(environment) { return "Unknown environment." }
     return nil
   }
 
   /// What an app sees: everything but the password.
   func json(hasPassword: Bool) -> [String: Any] {
-    var out: [String: Any] = ["id": id, "name": name, "title": title, "host": host, "port": port, "user": user,
+    var out: [String: Any] = ["id": id, "kind": kind, "name": name, "title": title, "host": host, "port": port, "user": user,
                               "database": database, "ssh": ssh, "readOnly": readOnly, "ssl": ssl,
                               "environment": environment, "color": color, "hasPassword": hasPassword]
     if let lastUsed { out["lastUsed"] = lastUsed.timeIntervalSince1970 * 1000 }
@@ -81,7 +102,9 @@ struct DatabaseSSHHost {
 /// Reads and writes connection URLs:
 ///   mysql://user:password@host:3306/database?ssh=alias&ssl=true&name=Shop
 ///   mariadb://…, jdbc:mysql://…, DATABASE_URL="mysql://…"
-///   mysql+ssh://sshuser@sshhost:22/user:password@127.0.0.1:3306/db (TablePlus)
+///   postgres://user:password@host:5432/database?sslmode=require, postgresql://…
+///   mysql+ssh://sshuser@sshhost:22/user:password@127.0.0.1:3306/db (TablePlus), postgres+ssh://…
+///   sqlite:///Users/me/app.db, sqlite:~/app.db
 enum DatabaseURL {
   struct Parsed {
     var connection: DatabaseConnection
@@ -96,23 +119,30 @@ enum DatabaseURL {
   /// Text that looks like it is meant to be a connection URL.
   static func looksLikeURL(_ text: String) -> Bool {
     let t = cleaned(text).lowercased()
-    return ["mysql://", "mariadb://", "mysql2://", "mysql+ssh://", "mariadb+ssh://"].contains { t.hasPrefix($0) }
+    return ["mysql://", "mariadb://", "mysql2://", "mysql+ssh://", "mariadb+ssh://", "postgres://", "postgresql://", "pgsql://",
+            "postgres+ssh://", "postgresql+ssh://", "sqlite:", "sqlite3:"].contains { t.hasPrefix($0) }
   }
 
   static func parse(_ text: String, sshHosts: [DatabaseSSHHost] = []) throws -> Parsed {
     let input = cleaned(text)
+    if let colon = input.firstIndex(of: ":"), ["sqlite", "sqlite3"].contains(input[..<colon].lowercased()) {
+      return try parseSQLite(String(input[input.index(after: colon)...]))
+    }
     guard let schemeEnd = input.range(of: "://") else {
-      throw Failure.invalid("Paste a URL such as mysql://user:password@host:3306/database.")
+      throw Failure.invalid("Paste a URL such as mysql://user:password@host:3306/database or postgres://user@host/database.")
     }
     let scheme = input[..<schemeEnd.lowerBound].lowercased()
     var rest = String(input[schemeEnd.upperBound...])
     let overSSH = scheme.hasSuffix("+ssh")
     let base = overSSH ? String(scheme.dropLast(4)) : scheme
-    guard ["mysql", "mariadb", "mysql2"].contains(base) else {
-      throw Failure.invalid("Only MySQL and MariaDB URLs are supported (this one is \(base)).")
+    let kinds = ["mysql": "mysql", "mariadb": "mysql", "mysql2": "mysql", "postgres": "postgres", "postgresql": "postgres", "pgsql": "postgres"]
+    guard let kind = kinds[base] else {
+      throw Failure.invalid("Only MySQL, MariaDB, PostgreSQL and SQLite URLs are supported (this one is \(base)).")
     }
 
     var connection = DatabaseConnection()
+    connection.kind = kind
+    connection.port = DatabaseConnection.defaultPort(kind)
     var password: String?
     var sshHost: String?, sshUser: String?, sshPort: Int?
 
@@ -174,14 +204,8 @@ enum DatabaseURL {
       case "sslmode", "tlsmode":
         connection.ssl = !["disable", "disabled", "false", "0", "allow", "prefer", "preferred"].contains(value.lowercased())
       case "readonly", "safemode": connection.readOnly = truthy
-      case "env", "environment":
-        let env = value.lowercased()
-        let aliases = ["dev": "development", "prod": "production", "test": "testing", "stage": "staging"]
-        let mapped = aliases[env] ?? env
-        if DatabaseConnection.environments.contains(mapped) { connection.environment = mapped }
-      case "statuscolor", "color":
-        let hex = value.hasPrefix("#") ? String(value.dropFirst()) : value
-        if hex.count == 6, hex.allSatisfy(\.isHexDigit) { connection.color = "#" + hex.lowercased() }
+      case "env", "environment": if let env = environment(value) { connection.environment = env }
+      case "statuscolor", "color": if let hex = color(value) { connection.color = hex }
       case "database", "dbname", "db": connection.database = value
       case "user", "username": connection.user = value
       case "password": password = value
@@ -198,27 +222,72 @@ enum DatabaseURL {
     return Parsed(connection: connection, password: password?.isEmpty == true ? nil : password)
   }
 
+  /// sqlite:///abs/path.db, sqlite://~/app.db or sqlite:/abs/path.db, with ?name=…&readonly=1&env=…
+  private static func parseSQLite(_ text: String) throws -> Parsed {
+    var path = text
+    var query = ""
+    if let q = path.firstIndex(of: "?") { query = String(path[path.index(after: q)...]); path = String(path[..<q]) }
+    path = decode(path)
+    if path.hasPrefix("//") { path.removeFirst(2) }
+    while path.hasPrefix("//") { path.removeFirst() }
+    var connection = DatabaseConnection()
+    connection.kind = "sqlite"
+    connection.database = path
+    for pair in query.split(separator: "&") {
+      let parts = pair.split(separator: "=", maxSplits: 1).map(String.init)
+      let key = parts[0].lowercased().replacingOccurrences(of: "_", with: "")
+      let value = parts.count > 1 ? decode(parts[1].replacingOccurrences(of: "+", with: " ")) : ""
+      switch key {
+      case "name", "label": connection.name = value
+      case "readonly", "safemode", "mode": connection.readOnly = ["1", "true", "yes", "on", "", "ro"].contains(value.lowercased())
+      case "env", "environment": connection.environment = environment(value) ?? ""
+      case "statuscolor", "color": connection.color = color(value) ?? ""
+      default: break
+      }
+    }
+    if let problem = connection.problem {
+      throw Failure.invalid(path.isEmpty ? "Add the file's path, e.g. sqlite:///Users/me/app.db." : problem + " For example sqlite:///Users/me/app.db.")
+    }
+    return Parsed(connection: connection, password: nil)
+  }
+
+  private static func environment(_ value: String) -> String? {
+    let env = value.lowercased()
+    let aliases = ["dev": "development", "prod": "production", "test": "testing", "stage": "staging"]
+    let mapped = aliases[env] ?? env
+    return DatabaseConnection.environments.contains(mapped) ? mapped : nil
+  }
+
+  private static func color(_ value: String) -> String? {
+    let hex = value.hasPrefix("#") ? String(value.dropFirst()) : value
+    return hex.count == 6 && hex.allSatisfy(\.isHexDigit) ? "#" + hex.lowercased() : nil
+  }
+
   /// A URL for the connection. Includes the password only when given one.
   static func format(_ c: DatabaseConnection, password: String? = nil) -> String {
+    var params: [(String, String)] = []
+    if c.kind != "sqlite" {
+      if !c.ssh.isEmpty { params.append(("ssh", c.ssh)) }
+      if c.ssl { params.append(c.kind == "postgres" ? ("sslmode", "require") : ("ssl", "true")) }
+    }
+    if c.readOnly { params.append(("readonly", "true")) }
+    if !c.environment.isEmpty { params.append(("env", c.environment)) }
+    if !c.color.isEmpty { params.append(("statusColor", String(c.color.dropFirst()))) }
+    if !c.name.isEmpty { params.append(("name", c.name)) }
+    let valueAllowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+#"))
+    let query = params.isEmpty ? "" : "?" + params.map { "\($0.0)=\($0.1.addingPercentEncoding(withAllowedCharacters: valueAllowed) ?? $0.1)" }.joined(separator: "&")
+    if c.kind == "sqlite" {
+      let path = c.database.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "?#"))) ?? c.database
+      return "sqlite://" + path + query
+    }
     let userAllowed = CharacterSet.urlUserAllowed.subtracting(CharacterSet(charactersIn: ":@/?#"))
-    var out = "mysql://" + (c.user.addingPercentEncoding(withAllowedCharacters: userAllowed) ?? c.user)
+    var out = (c.kind == "postgres" ? "postgresql://" : "mysql://") + (c.user.addingPercentEncoding(withAllowedCharacters: userAllowed) ?? c.user)
     if let password, !password.isEmpty {
       out += ":" + (password.addingPercentEncoding(withAllowedCharacters: userAllowed) ?? password)
     }
     let host = c.host.contains(":") ? "[\(c.host)]" : c.host
     out += "@\(host):\(c.port)/" + (c.database.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))) ?? c.database)
-    var params: [(String, String)] = []
-    if !c.ssh.isEmpty { params.append(("ssh", c.ssh)) }
-    if c.ssl { params.append(("ssl", "true")) }
-    if c.readOnly { params.append(("readonly", "true")) }
-    if !c.environment.isEmpty { params.append(("env", c.environment)) }
-    if !c.color.isEmpty { params.append(("statusColor", String(c.color.dropFirst()))) }
-    if !c.name.isEmpty { params.append(("name", c.name)) }
-    if !params.isEmpty {
-      let valueAllowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+#"))
-      out += "?" + params.map { "\($0.0)=\($0.1.addingPercentEncoding(withAllowedCharacters: valueAllowed) ?? $0.1)" }.joined(separator: "&")
-    }
-    return out
+    return out + query
   }
 
   /// Splits user@host[:port] (or an alias) for the ssh command line.
