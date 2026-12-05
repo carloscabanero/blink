@@ -85,7 +85,7 @@ import SSH
     guard presenter != nil else { return nil }
     return await withCheckedContinuation { continuation in
       let alert = UIAlertController(title: "Import Connection from URL",
-        message: problem ?? "Paste a MySQL, MariaDB or PostgreSQL URL, for example mysql://user:password@host:3306/database or postgres://user:password@host:5432/database, or sqlite:~/Documents/file.db. TablePlus mysql+ssh:// and postgres+ssh:// URLs work too. Add ?ssh=alias to go through one of your Blink hosts.",
+        message: problem ?? "Paste a MySQL, MariaDB or PostgreSQL URL, for example mysql://user:password@host:3306/database or postgres://user:password@host:5432/database, or sqlite:~/Documents/file.db. TablePlus mysql+ssh:// and postgres+ssh:// URLs work too. Add ?ssh=alias to go through one of your Blink hosts (for sqlite:, the file is then on that host).",
         preferredStyle: .alert)
       alert.addTextField { field in
         field.text = prefill
@@ -165,6 +165,7 @@ private struct DatabaseConnectionForm: View {
   private static let kindNames = ["MySQL / MariaDB", "PostgreSQL", "SQLite"]
 
   private var isSQLite: Bool { draft.kind == "sqlite" }
+  private var isRemote: Bool { !draft.ssh.trimmingCharacters(in: .whitespaces).isEmpty }
 
   /// Changing the type moves the port to the new type's default unless it was edited.
   private var kind: Binding<String> {
@@ -204,22 +205,28 @@ private struct DatabaseConnectionForm: View {
           row("Database") { TextField("Optional", text: $draft.database) }
         }
       }
-      if isSQLite {
+      Section(header: Text("Over SSH"), footer: Text(isSQLite
+        ? "With SSH, the file is on that server and Blink runs its sqlite3 (3.37 or newer) in safe mode. Uses your Blink keys."
+        : "With SSH, Host is as seen from the SSH server, usually 127.0.0.1. Tunnels use your Blink keys.")) {
+        HStack {
+          TextField("None — connect directly", text: $draft.ssh).textInputAutocapitalization(.never).autocorrectionDisabled()
+          Menu {
+            Button("None") { draft.ssh = "" }
+            ForEach(sshHosts, id: \.alias) { host in Button(host.alias) { draft.ssh = host.alias } }
+          } label: { Image(systemName: "chevron.up.chevron.down") }
+        }
+      }
+      if isSQLite && isRemote {
+        Section(header: Text("File on the Server"), footer: Text("A full path, or ~/ for your home folder on the server.")) {
+          TextField("~/app.db", text: $draft.database)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+        }
+      } else if isSQLite {
         Section(header: Text("File"), footer: Text(fileNote.isEmpty ? "Databases live in Blink's Documents folder, which the Files app shows under Blink. Files chosen elsewhere are copied into Documents/Databases." : fileNote)) {
           TextField("~/Documents/Databases/file.db", text: $draft.database)
             .textInputAutocapitalization(.never).autocorrectionDisabled()
           Button("Choose File…") { choosingFile = true }
           Button("New Database…") { newName = ""; naming = true }
-        }
-      } else {
-        Section(header: Text("Over SSH"), footer: Text("With SSH, Host is as seen from the SSH server, usually 127.0.0.1. Tunnels use your Blink keys.")) {
-          HStack {
-            TextField("None — connect directly", text: $draft.ssh).textInputAutocapitalization(.never).autocorrectionDisabled()
-            Menu {
-              Button("None") { draft.ssh = "" }
-              ForEach(sshHosts, id: \.alias) { host in Button(host.alias) { draft.ssh = host.alias } }
-            } label: { Image(systemName: "chevron.up.chevron.down") }
-          }
         }
       }
       Section {
@@ -253,7 +260,7 @@ private struct DatabaseConnectionForm: View {
           c.user = c.user.trimmingCharacters(in: .whitespacesAndNewlines)
           c.database = c.database.trimmingCharacters(in: .whitespacesAndNewlines)
           c.ssh = c.ssh.trimmingCharacters(in: .whitespacesAndNewlines)
-          if c.kind == "sqlite" { c.ssh = ""; c.ssl = false }
+          if c.kind == "sqlite" { c.ssl = false }
           finish((c, password))
         }
       }
@@ -418,6 +425,22 @@ final class BlinkSSHTunnel: DatabaseTunnel, @unchecked Sendable {
   }
 
   func openStream(host: String, port: Int) throws -> MySQLTransport {
+    try open(describe: "The SSH server couldn't reach \(host):\(port)") { client in
+      client.requestForward(to: host, port: Int32(port), from: "127.0.0.1", localPort: 0)
+    }
+  }
+
+  /// Runs `command` on the server (SQLite over SSH): its output comes back on
+  /// the stream (the command sends its errors there too), writes go to its input.
+  func openCommand(_ command: String) throws -> MySQLTransport {
+    try open(describe: "The SSH server couldn't run the command") { client in
+      client.requestExec(command: command)
+    }
+  }
+
+  /// A channel from `request`, bridged to a socket pair.
+  private func open(describe: String,
+                    _ request: @escaping (SSHClient) -> AnyPublisher<SSH.Stream, Error>) throws -> MySQLTransport {
     guard let (client, runLoop) = lock.withLock({ () -> (SSHClient, RunLoop)? in
       guard alive, let client, let runLoop else { return nil }
       return (client, runLoop)
@@ -429,7 +452,7 @@ final class BlinkSSHTunnel: DatabaseTunnel, @unchecked Sendable {
     let ready = DispatchSemaphore(value: 0)
     var failure: Error?
     runLoop.perform {
-      let request = client.requestForward(to: host, port: Int32(port), from: "127.0.0.1", localPort: 0)
+      let request = request(client)
         .sink(receiveCompletion: { completion in
           if case .failure(let error) = completion { failure = error; ready.signal() }
         }, receiveValue: { [self] stream in
@@ -445,7 +468,7 @@ final class BlinkSSHTunnel: DatabaseTunnel, @unchecked Sendable {
     CFRunLoopWakeUp(runLoop.getCFRunLoop())
     if ready.wait(timeout: .now() + 20) == .timedOut || failure != nil {
       Darwin.close(near); Darwin.close(far)
-      throw DatabaseFailure("The SSH server couldn't reach \(host):\(port)" + (failure.map { ": \($0.localizedDescription)" } ?? " (timed out)."))
+      throw DatabaseFailure(describe + (failure.map { ": \($0.localizedDescription)" } ?? " (timed out)."))
     }
     return SocketTransport(fd: far)
   }

@@ -55,7 +55,10 @@ struct DatabaseConnection: Codable, Equatable {
 
   var title: String {
     if !name.isEmpty { return name }
-    if kind == "sqlite" { return (database as NSString).lastPathComponent }
+    if kind == "sqlite" {
+      let file = (database as NSString).lastPathComponent
+      return ssh.isEmpty ? file : "\(file) on \(ssh)"
+    }
     let place = ssh.isEmpty ? host : ssh
     return database.isEmpty ? "\(user)@\(place)" : "\(database) on \(place)"
   }
@@ -70,7 +73,7 @@ struct DatabaseConnection: Codable, Equatable {
       if !(database.hasPrefix("/") || database.hasPrefix("~/")) || database.contains(where: { $0 == "\0" || $0.isNewline }) {
         return "Enter the database file's full path."
       }
-      if !ssh.isEmpty { return "SQLite opens a file on this device, so it can't go over SSH." }
+      if !ssh.isEmpty && (unsafe(ssh) || DatabaseURL.sshDestination(ssh) == nil) { return "Enter an SSH host alias or user@host[:port]." }
       return nil
     }
     if user.isEmpty { return "Enter a user." }
@@ -222,7 +225,8 @@ enum DatabaseURL {
     return Parsed(connection: connection, password: password?.isEmpty == true ? nil : password)
   }
 
-  /// sqlite:///abs/path.db, sqlite://~/app.db or sqlite:/abs/path.db, with ?name=…&readonly=1&env=…
+  /// sqlite:///abs/path.db, sqlite://~/app.db or sqlite:/abs/path.db, with ?ssh=alias&name=…&readonly=1&env=…
+  /// (with ssh, the path is on that server)
   private static func parseSQLite(_ text: String) throws -> Parsed {
     var path = text
     var query = ""
@@ -242,6 +246,7 @@ enum DatabaseURL {
       case "readonly", "safemode", "mode": connection.readOnly = ["1", "true", "yes", "on", "", "ro"].contains(value.lowercased())
       case "env", "environment": connection.environment = environment(value) ?? ""
       case "statuscolor", "color": connection.color = color(value) ?? ""
+      case "ssh", "sshhost", "via": connection.ssh = value
       default: break
       }
     }
@@ -266,10 +271,8 @@ enum DatabaseURL {
   /// A URL for the connection. Includes the password only when given one.
   static func format(_ c: DatabaseConnection, password: String? = nil) -> String {
     var params: [(String, String)] = []
-    if c.kind != "sqlite" {
-      if !c.ssh.isEmpty { params.append(("ssh", c.ssh)) }
-      if c.ssl { params.append(c.kind == "postgres" ? ("sslmode", "require") : ("ssl", "true")) }
-    }
+    if !c.ssh.isEmpty { params.append(("ssh", c.ssh)) }
+    if c.kind != "sqlite", c.ssl { params.append(c.kind == "postgres" ? ("sslmode", "require") : ("ssl", "true")) }
     if c.readOnly { params.append(("readonly", "true")) }
     if !c.environment.isEmpty { params.append(("env", c.environment)) }
     if !c.color.isEmpty { params.append(("statusColor", String(c.color.dropFirst()))) }

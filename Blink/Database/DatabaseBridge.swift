@@ -3,7 +3,8 @@ import Security
 
 // The `blink.database` API for one app tab, shared by Wink (macOS) and Blink
 // (iOS): MySQL/MariaDB (MySQLClient.swift), PostgreSQL (PostgresClient.swift)
-// and SQLite (SQLiteClient.swift). Platform-neutral: keep these files
+// and SQLite (SQLiteClient.swift: files here, or through sqlite3 on an SSH
+// host). Platform-neutral: keep these files
 // identical in both hosts. Each host supplies dialogs (DatabaseHostUI) and
 // SSH tunnels (DatabaseTunnel).
 //
@@ -30,6 +31,10 @@ protocol DatabaseTunnel: AnyObject {
   var isAlive: Bool { get }
   /// Called on a background queue; may block.
   func openStream(host: String, port: Int) throws -> MySQLTransport
+  /// Runs `command` on the server (for SQLite over SSH): writes go to its
+  /// input, reads return its output (stdout and stderr). Called on a
+  /// background queue; may block.
+  func openCommand(_ command: String) throws -> MySQLTransport
   func close()
 }
 
@@ -358,6 +363,16 @@ extension PostgresClient: DatabaseClient {
   func currentDatabase() throws -> String { try query("SELECT current_database()").rows.first?.first as? String ?? "" }
 }
 
+extension RemoteSQLiteClient: DatabaseClient {
+  var sessionID: Int { 0 }
+  func run(_ sql: String, params: [Any], maxRows: Int, maxCell: Int) throws -> [String: Any] {
+    let r = try query(sql, params: params, maxRows: maxRows, maxCell: maxCell)
+    return reply(columns: r.columns.map { ["name": $0.name, "table": $0.table, "type": $0.type, "length": 0, "flags": [String]()] },
+                 rows: r.rows, truncated: r.truncated, affected: r.affected, insertID: r.insertID.map(String.init))
+  }
+  func currentDatabase() throws -> String { "main" }
+}
+
 extension SQLiteClient: DatabaseClient {
   var sessionID: Int { 0 }
   func run(_ sql: String, params: [Any], maxRows: Int, maxCell: Int) throws -> [String: Any] {
@@ -404,7 +419,18 @@ final class DatabaseSession: @unchecked Sendable {
       let c = connection
       switch c.kind {
       case "sqlite":
-        return (try SQLiteClient(path: c.database, readOnly: c.readOnly), nil)
+        guard let tunnel else { return (try SQLiteClient(path: c.database, readOnly: c.readOnly), nil) }
+        let shell = try tunnel.openCommand(RemoteSQLiteClient.command(path: c.database, readOnly: c.readOnly))
+        return (try RemoteSQLiteClient(transport: shell, path: c.database, host: c.ssh, runOnHost: { [weak tunnel] command in
+          // Waits up to 10 s for the command to finish.
+          guard let run = try? tunnel?.openCommand(command) else { return }
+          let timer = DispatchWorkItem { run.close() }
+          DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timer)
+          var buffer = [UInt8](repeating: 0, count: 512)
+          while let n = try? buffer.withUnsafeMutableBytes({ try run.read($0) }), n > 0 {}
+          timer.cancel()
+          run.close()
+        }), nil)
       case "postgres":
         func signIn(_ name: String) throws -> PostgresClient {
           try PostgresClient(transport: transport(),
@@ -467,6 +493,10 @@ final class DatabaseSession: @unchecked Sendable {
       lock.withLock { running = true }
       defer { lock.withLock { running = false } }
       do { return try work() }
+      catch let error as RemoteShellEnded {
+        closeClient()
+        throw DatabaseFailure(error.message + " The next query reconnects.")
+      }
       catch let error as MySQLError {
         switch error {
         case .closed, .io:
@@ -563,6 +593,7 @@ final class DatabaseSession: @unchecked Sendable {
       return (endpoint.connection, endpoint.socketPath, client)
     }) else { return false }
     if let sqlite = client as? SQLiteClient { sqlite.interrupt(); return true }
+    if client is RemoteSQLiteClient { return false }   // ending the shell is the only way; cancel() drops the session
     let postgres = (client as? PostgresClient).map { (processID: $0.processID, secretKey: $0.secretKey) }
     let thread = client.sessionID
     return await withCheckedContinuation { continuation in
