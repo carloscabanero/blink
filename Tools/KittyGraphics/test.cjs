@@ -93,6 +93,14 @@ const assert = require('node:assert/strict');
       term.clearHome(); await settle();
       check(term.graphics.phPool.every(c => c.style.display === 'none'), 'clearing placeholder text hides image');
 
+      // SGR 58 operands containing zero must not reset the foreground image ID.
+      for (const color of ['58;2;0;0;1', '58;5;0']) {
+        term.clearHome(); await settle();
+        term.interpret(`\x1b[38;2;1;2;3m\x1b[${color};4m\u{10eeee}\u0305\u0305\x1b[0m`);
+        await settle();
+        check(term.graphics.phPool.some(c => c.style.display !== 'none' && red(c)),
+          'placeholder retains image ID after ' + color);
+      }
       // PNG upload larger than hterm's old 1024 byte string cap, with Kitty
       // m=1/m=0 chunks; query must not retain the decoded image.
       const png = document.createElement('canvas'); png.width = png.height = 64;
