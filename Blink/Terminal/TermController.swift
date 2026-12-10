@@ -498,8 +498,7 @@ struct ProgramStatus: Equatable {
 
 extension TermController {
   /// Keeps the status for the HUD and, when the program becomes blocked,
-  /// finishes or fails while you aren't looking at this terminal, notifies
-  /// like an OSC notification does (Settings ▸ Notifications ▸ OSC).
+  /// finishes or fails while you aren't looking at this terminal, notifies.
   @objc func viewProgramStatus(_ data: [AnyHashable : Any]!) {
     let status = ProgramStatus(data?["summary"])
     let changed = status != programStatus
@@ -517,7 +516,7 @@ extension TermController {
       "title": "\(status.symbol) \(status.headline)",
       "body": [_termView.title, status.message ?? status.title]
         .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"),
-      "type": BKNotificationType.osc.rawValue,
+      "type": BKNotificationType.programStatus.rawValue,
     ])
   }
 }
@@ -526,6 +525,9 @@ extension TermController {
 @objc enum BKNotificationType: NSInteger {
   case bell = 0
   case osc = 1
+  /// OSC 7501 program status. Not behind the OSC notifications setting
+  /// (off by default): the caller already checks that you aren't looking.
+  case programStatus = 2
 }
 
 // MARK: - TermDeviceDelegate methods
