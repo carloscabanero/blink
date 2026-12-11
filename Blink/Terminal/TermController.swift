@@ -215,6 +215,9 @@ class TermController: UIViewController {
   private var bellTower = BellTower.shared
   private var _bellObservation: AnyCancellable?
   private(set) var bellState: Bell.ReceivedState?
+  /// The most urgent OSC 7501 report from the program in this terminal.
+  private(set) var programStatus: ProgramStatus?
+  private var _lastProgramStatusNotification = -Double.infinity
 
   required init(meta: SessionMeta? = nil) {
     _meta = meta ?? SessionMeta()
@@ -363,13 +366,14 @@ extension TermController {
   func createBell(name: String) throws -> Bell {
     if let bell = bell { return bell }
     guard let payload = _sessionPayload else { throw BellError.missingPayload }
-    let bell = try bellTower.createBell(name: name)
+    let bell = try bellTower.createBell(name: name, ownerID: meta.key)
     payload.bell = bell
     // NOTE: A crash before suspension can lose this Bell's owner association.
     // In the future, persist Bell ownership before binding, independently of session suspension.
     _observeBell()
     try bindBell(level: .loud) // explicit prototype creation policy
 
+    #if DEBUG
     let log = Zuse.logger(.machine, "Bell")
     log.info("CLI push: BELL_ID='\(bell.id.uuidString)'")
     log.info("CLI push: BLINK_BUNDLE_ID='\(Bundle.main.bundleIdentifier ?? "unknown")'")
@@ -379,6 +383,7 @@ extension TermController {
     } else {
       log.info("CLI push: APNs registration pending; APNS_DEVICE_TOKEN will be logged when received")
     }
+    #endif
     return bell
   }
 
@@ -435,10 +440,94 @@ let _apiRoutes:[String: (MCPSession, String) -> AnyPublisher<String, Never>] = [
 ]
 
 
+// MARK: - Program status (OSC 7501)
+
+/// A program's report of what it's doing (OSC 7501 Program Status Protocol,
+/// spec rev 0.4). term.js parses and validates the sequences, keeps the
+/// terminal's records and hands over the most urgent one.
+struct ProgramStatus: Equatable {
+  enum State: String { case idle, working, done, blocked, error }
+
+  let state: State
+  let kind: String?    // blocked only: permission, question or auth
+  let app: String?
+  let title: String?
+  let message: String? // control characters and bidi overrides already refused or removed
+  let progress: Int?
+
+  init?(_ any: Any?) {
+    guard let d = any as? [String: Any], let s = d["state"] as? String, let state = State(rawValue: s) else {
+      return nil
+    }
+    self.state = state
+    kind = d["kind"] as? String
+    app = d["app"] as? String
+    title = d["title"] as? String
+    message = d["msg"] as? String
+    progress = d["progress"] as? Int
+  }
+
+  /// "claude needs permission", "make finished", …
+  var headline: String {
+    let who = app ?? "A program"
+    switch state {
+    case .blocked:
+      switch kind {
+      case "permission": return "\(who) needs permission"
+      case "question": return "\(who) has a question"
+      case "auth": return "\(who) needs you to sign in"
+      default: return "\(who) needs you"
+      }
+    case .done: return "\(who) finished"
+    case .error: return "\(who) failed"
+    case .working: return progress.map { "\(who) is working · \($0)%" } ?? "\(who) is working"
+    case .idle: return "\(who) is idle"
+    }
+  }
+
+  var symbol: String {
+    switch state {
+    case .idle: return "○"
+    case .working: return "◐"
+    case .blocked: return "⚠︎"
+    case .done: return "✓"
+    case .error: return "✗"
+    }
+  }
+}
+
+extension TermController {
+  /// Keeps the status for the HUD and, when the program becomes blocked,
+  /// finishes or fails while you aren't looking at this terminal, notifies.
+  @objc func viewProgramStatus(_ data: [AnyHashable : Any]!) {
+    let status = ProgramStatus(data?["summary"])
+    let changed = status != programStatus
+    programStatus = status
+    if changed {
+      delegate?.terminalBellStateChanged?(control: self) // refreshes a HUD that is showing
+    }
+
+    guard let status = status, data?["notify"] as? Bool == true else { return }
+    let lookingAtIt = _termView.isFocused() && UIApplication.shared.applicationState == .active
+    let now = ProcessInfo.processInfo.systemUptime
+    guard !lookingAtIt, now - _lastProgramStatusNotification >= 3 else { return }
+    _lastProgramStatusNotification = now
+    viewNotify([
+      "title": "\(status.symbol) \(status.headline)",
+      "body": [_termView.title, status.message ?? status.title]
+        .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"),
+      "type": BKNotificationType.programStatus.rawValue,
+    ])
+  }
+}
+
 /// Types of supported notifications
 @objc enum BKNotificationType: NSInteger {
   case bell = 0
   case osc = 1
+  /// OSC 7501 program status. Not behind the OSC notifications setting
+  /// (off by default): the caller already checks that you aren't looking.
+  case programStatus = 2
 }
 
 // MARK: - TermDeviceDelegate methods

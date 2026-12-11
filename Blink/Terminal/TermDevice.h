@@ -60,6 +60,7 @@
 - (void)apiCall:(NSString *)api andRequest:(NSString *)request;
 - (void)viewNotify:(NSDictionary *)data;
 - (void)viewDidReceiveBellRing;
+- (void)viewProgramStatus:(NSDictionary *)data;
 - (void)viewLayoutModeChanged:(BKLayoutMode)mode;
 - (UIViewController *)viewController;
 

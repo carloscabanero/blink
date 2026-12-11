@@ -465,6 +465,10 @@ static int __sizeOfIncompleteSequenceAtTheEnd(const char *buffer, size_t len) {
   [_delegate viewDidReceiveBellRing];
 }
 
+- (void)viewProgramStatus:(NSDictionary *)data {
+  [_delegate viewProgramStatus:data];
+}
+
 - (void)viewLayoutModeChanged:(BKLayoutMode)mode {
   [_delegate viewLayoutModeChanged:mode];
 }

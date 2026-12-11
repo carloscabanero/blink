@@ -39,13 +39,20 @@ extension AppDelegate {
     guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
           let delegate = response.targetScene?.delegate as? SceneDelegate else { return }
     let content = response.notification.request.content
+    // An encrypted ring that names its host (`ring` on a remote machine)
+    // reconnects there and attaches to its tmux pane, so a closed tab or a
+    // dropped connection doesn't strand you.
+    if let reconnect = Self.bellReconnect(content.userInfo) {
+      delegate.spaceController.runShellSessionIntent(command: reconnect.sshCommand)
+      return
+    }
     do {
       let workURL: URL?
       if let target = content.targetContentIdentifier, let url = URL(string: target), WorkURL.recognizes(url) {
         workURL = url
-      } else if let push = BellMockPush.decode(content.userInfo) {
+      } else if let bellID = BellWireEnvelope.bellID(content.userInfo) ?? BellMockPush.decode(content.userInfo)?.bellID {
         // Fallback notification if not processed by the NSE, try to unpack.
-        workURL = try BellTower.shared.workURL(for: push.bellID)
+        workURL = try BellTower.shared.workURL(for: bellID)
       } else {
         workURL = nil
       }
@@ -57,5 +64,13 @@ extension AppDelegate {
     } catch {
       Zuse.logger(.machine, "Bell").error("Could not resolve Bell notification target")
     }
+  }
+
+  static func bellReconnect(_ userInfo: [AnyHashable: Any]) -> BellReconnect? {
+    guard let bellID = BellWireEnvelope.bellID(userInfo),
+          (userInfo["bell"] as? [String: Any])?["enc"] as? Bool == true,
+          let binding = try? BellBindingStore().binding(for: bellID),
+          binding.contentSecret != nil else { return nil }
+    return BellMockPush.decode(userInfo, contentSecret: binding.contentSecret)?.reconnect
   }
 }

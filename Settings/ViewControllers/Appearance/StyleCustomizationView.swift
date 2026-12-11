@@ -363,6 +363,7 @@ struct TerminalPreviewCell: UIViewRepresentable {
     func viewAPICall(_ api: String!, andJSONRequest request: String!) {}
     func viewNotify(_ data: [AnyHashable: Any]!) {}
     func viewDidReceiveBellRing() {}
+    func viewProgramStatus(_ data: [AnyHashable: Any]!) {}
     func viewLayoutModeChanged(_ mode: BKLayoutMode) {}
 
     private func writeColorShowcase() {

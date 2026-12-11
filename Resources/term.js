@@ -31,6 +31,216 @@ hterm.Terminal.prototype.ringBell = function() {
   _postMessage('ring-bell', null);
 };
 
+// ---- OSC 7501 Program Status (spec rev 0.4) ----------------------------
+// https://www.superlogical.com/rex/docs/build/program-status
+// A program reports what it is doing: ESC ] 7501 ; state=blocked:kind=
+// permission:app=claude:msg=<base64> ST. This block is shared verbatim by
+// Wink (Resources/wink.js) and Blink (Resources/term.js); only
+// the install() call after it differs. It keeps one terminal's records and
+// posts the most urgent one, plus whether this report should notify.
+const ProgramStatus = (() => {
+  const STATES = ['idle', 'working', 'done', 'blocked', 'error'];
+  const KINDS = ['permission', 'question', 'auth'];
+  const QUERY_REPLY = '\x1b]7501;?:states=' + STATES.join(',') +
+      ':kinds=' + KINDS.join(',') + '\x1b\\';
+  const VALUE = /^[A-Za-z0-9_.,+/=-]*$/;
+  const SEGMENT = /^[A-Za-z0-9_.+-]{1,32}$/;
+  const MAX_RECORDS = 256;
+  const RANK = {blocked: 5, error: 4, working: 3, done: 2, idle: 1};
+  const NOTIFY = ['blocked', 'done', 'error'];
+  const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+  // Bidi overrides and isolates could disguise the text; drop them.
+  const BIDI = /[؜‎‏‪-‮⁦-⁩]/g;
+
+  // base64 UTF-8 (padding optional). Null if malformed, too long, or
+  // carrying control characters: the spec discards the whole report then.
+  function decodeText(value, maxEncoded, maxDecoded) {
+    if (value.length > maxEncoded || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return null;
+    let s = value.replace(/=+$/, '');
+    if (s.length % 4 === 1) return null;
+    s += '='.repeat((4 - s.length % 4) % 4);
+    let text;
+    try {
+      const bytes = Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+      if (bytes.length > maxDecoded) return null;
+      text = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
+    } catch (e) {
+      return null;
+    }
+    return CONTROL.test(text) ? null : text.replace(BIDI, '');
+  }
+
+  // One report, or null when the spec says to ignore it.
+  function parse(s) {
+    if (s.length > 4096) return null;
+    const pairs = {};
+    for (const part of s.split(':')) {
+      const eq = part.indexOf('=');
+      if (eq < 0) continue;
+      const key = part.slice(0, eq).trim();
+      const value = part.slice(eq + 1).trim();
+      if (!key || key.length > 16 || !VALUE.test(value)) continue; // malformed pair
+      pairs[key] = value; // the last repeat wins
+    }
+    const state = pairs.state;
+    if (state !== 'clear' && !STATES.includes(state)) return null;
+    let id = ''; // root
+    if ('id' in pairs) {
+      const segments = pairs.id.split('/');
+      if (pairs.id.length > 128 || segments.length > 8 ||
+          !segments.every((x) => SEGMENT.test(x))) return null;
+      id = pairs.id;
+    }
+    const r = {id, state};
+    if (state === 'clear') return r;
+    if (state === 'blocked' && KINDS.includes(pairs.kind)) r.kind = pairs.kind;
+    if ((state === 'working' || state === 'blocked') && /^\d{1,3}$/.test(pairs.progress || '')) {
+      const p = Number(pairs.progress);
+      if (p <= 100) r.progress = p;
+    }
+    if (pairs.app && SEGMENT.test(pairs.app)) r.app = pairs.app; // invalid = absent
+    for (const [key, maxEncoded, maxDecoded] of [['title', 256, 192], ['msg', 2732, 2048]]) {
+      if (!(key in pairs)) continue;
+      const text = decodeText(pairs[key], maxEncoded, maxDecoded);
+      if (text === null) return null;
+      r[key] = text;
+    }
+    return r;
+  }
+
+  // One terminal's records. Map order is update order, oldest first, so
+  // eviction drops the least recently updated record.
+  class Records {
+    constructor() { this.map = new Map(); }
+
+    get size() { return this.map.size; }
+
+    // Applies a report and says whether it should notify: a record entering
+    // blocked, done or error, or blocked on something else.
+    apply(r) {
+      if (r.state === 'clear') {
+        this.clear(r.id);
+        return false;
+      }
+      const before = this.map.get(r.id);
+      this.map.delete(r.id); // a report replaces its record completely
+      this.map.set(r.id, r);
+      if (this.map.size > MAX_RECORDS) this.map.delete(this.map.keys().next().value);
+      return NOTIFY.includes(r.state) &&
+          (!before || before.state !== r.state || before.kind !== r.kind);
+    }
+
+    // Removes a record and its children; no id removes everything.
+    clear(id) {
+      if (!id) return this.map.clear();
+      for (const key of [...this.map.keys()]) {
+        if (key === id || key.startsWith(id + '/')) this.map.delete(key);
+      }
+    }
+
+    // A new shell prompt (OSC 133;A) ends working and blocked records.
+    prompt() {
+      let changed = false;
+      for (const [key, r] of [...this.map]) {
+        if (r.state === 'working' || r.state === 'blocked') {
+          this.map.delete(key);
+          changed = true;
+        }
+      }
+      return changed;
+    }
+
+    // app is inherited from the nearest ancestor that has one.
+    app(id) {
+      for (let p = id; ;) {
+        const r = this.map.get(p);
+        if (r && r.app) return r.app;
+        if (!p) return undefined;
+        const slash = p.lastIndexOf('/');
+        p = slash < 0 ? '' : p.slice(0, slash);
+      }
+    }
+
+    // The most urgent record (most recently updated on ties), or null.
+    summary() {
+      let best = null;
+      for (const r of this.map.values()) {
+        if (!best || RANK[r.state] >= RANK[best.state]) best = r;
+      }
+      if (!best) return null;
+      const out = Object.assign({}, best, {count: this.map.size});
+      const app = this.app(best.id);
+      if (app) out.app = app;
+      return out;
+    }
+  }
+
+  // Installs the handlers. post(summary, notify) gets the terminal's most
+  // urgent record (null once there are none) after every change.
+  function install(post) {
+    const records = (terminal) => terminal.programStatus_ ||
+        (terminal.programStatus_ = new Records());
+
+    hterm.VT.OSC['7501'] = function(parseState) {
+      const s = parseState.args[0] || '';
+      const terminal = this.terminal;
+      if (s.trim() === '?') {
+        // Answered synchronously, so it precedes any DA1 reply the program
+        // asked for right after: that ordering is the feature test.
+        terminal.io.sendString(QUERY_REPLY);
+        return;
+      }
+      const r = parse(s);
+      if (!r) return;
+      const recs = records(terminal);
+      const hadAny = recs.size > 0;
+      const notify = recs.apply(r);
+      if (hadAny || recs.size > 0) post(recs.summary(), notify);
+    };
+
+    // Shell integration prompt marks. Only 133;A matters here; hterm
+    // ignored all of 133 before, so the rest stays ignored.
+    const osc133 = hterm.VT.OSC['133'];
+    hterm.VT.OSC['133'] = function(parseState) {
+      if (osc133) osc133.call(this, parseState);
+      const recs = this.terminal.programStatus_;
+      if (/^A(;|$)/.test(parseState.args[0] || '') && recs && recs.prompt()) {
+        post(recs.summary(), false);
+      }
+    };
+
+    // RIS (ESC c) removes every record; DECSTR doesn't reset the terminal.
+    const reset = hterm.Terminal.prototype.reset;
+    hterm.Terminal.prototype.reset = function() {
+      reset.apply(this, arguments);
+      if (this.programStatus_ && this.programStatus_.size > 0) {
+        this.programStatus_.clear('');
+        post(null, false);
+      }
+    };
+  }
+
+  return {parse, Records, install, QUERY_REPLY};
+})();
+// ---- end OSC 7501 ---------------------------------------------------------
+
+// Blink shows the most urgent record in the HUD and notifies from the native
+// side (TermController.viewProgramStatus).
+ProgramStatus.install((summary, notify) => _postMessage('program-status', {summary, notify}));
+
+// This hterm copies its handler tables into a private map when it loads, so
+// handlers added afterwards (the two above) are only reached through here.
+(() => {
+  const late = {OSC: ['7501', '133']};
+  const dispatch = hterm.VT.prototype.dispatch;
+  hterm.VT.prototype.dispatch = function(type, code, parseState) {
+    if (late[type] && late[type].includes(code)) {
+      return hterm.VT[type][code].call(this, parseState, code);
+    }
+    return dispatch.call(this, type, code, parseState);
+  };
+})();
+
 hterm.Terminal.prototype.copyStringToClipboard = function(content) {
   if (this.prefs_.get('enable-clipboard-notice')) {
     setTimeout(this.showOverlay.bind(this, hterm.notifyCopyMessage, 500), 200);

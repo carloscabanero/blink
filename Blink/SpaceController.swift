@@ -558,6 +558,11 @@ Please go to your subscriptions and cancel one of them!
       sceneTitle += " | " + geometry
     }
     
+    if let status = term.programStatus {
+      hud.label.numberOfLines += 1
+      hud.label.text = (hud.label.text ?? "") + "\n\(status.symbol) " + status.headline
+    }
+
     if let state = term.bellState {
       let details = [state.title, state.state?.rawValue, state.progress.map { "\($0)%" }]
         .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
