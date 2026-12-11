@@ -39,6 +39,13 @@ extension AppDelegate {
     guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
           let delegate = response.targetScene?.delegate as? SceneDelegate else { return }
     let content = response.notification.request.content
+    // An encrypted ring that names its host (`ring` on a remote machine)
+    // reconnects there and attaches to its tmux pane, so a closed tab or a
+    // dropped connection doesn't strand you.
+    if let reconnect = Self.bellReconnect(content.userInfo) {
+      delegate.spaceController.runShellSessionIntent(command: reconnect.sshCommand)
+      return
+    }
     do {
       let workURL: URL?
       if let target = content.targetContentIdentifier, let url = URL(string: target), WorkURL.recognizes(url) {
@@ -57,5 +64,13 @@ extension AppDelegate {
     } catch {
       Zuse.logger(.machine, "Bell").error("Could not resolve Bell notification target")
     }
+  }
+
+  static func bellReconnect(_ userInfo: [AnyHashable: Any]) -> BellReconnect? {
+    guard let bellID = BellWireEnvelope.bellID(userInfo),
+          (userInfo["bell"] as? [String: Any])?["enc"] as? Bool == true,
+          let binding = try? BellBindingStore().binding(for: bellID),
+          binding.contentSecret != nil else { return nil }
+    return BellMockPush.decode(userInfo, contentSecret: binding.contentSecret)?.reconnect
   }
 }

@@ -30,6 +30,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 import Combine
+import CryptoKit
 import UIKit
 import UserNotifications
 import XCTest
@@ -370,5 +371,64 @@ final class BellFlowTests: XCTestCase {
     wait(for: [delivered], timeout: 1)
     service.serviceExtensionTimeWillExpire()
     return try XCTUnwrap(result)
+  }
+}
+
+// Tapping a ring from `ring` reconnects to the host's tmux pane.
+final class BellReconnectTests: XCTestCase {
+  private let secret = SymmetricKey(size: .bits256)
+  private let bellHex = "ae4ea5abe6ec0b72b5c14a8ff1b8eae4"
+
+  private func b64url(_ d: Data) -> String {
+    d.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+  }
+
+  /// A relay push envelope sealed the way bellproto does it.
+  private func envelope(meta: [String: Any]?, encrypted: Bool = true) throws -> [String: Any] {
+    let id = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
+    let ts = Int64(Date().timeIntervalSince1970)
+    var e: [String: Any] = ["v": 1, "bell_id": bellHex, "id": b64url(id), "ts": ts, "state": "attention"]
+    var fields: [String: Any] = ["title": "Bell on build-01", "body": "A program in tmux rang the bell."]
+    if let meta = meta { fields["meta"] = meta }
+    guard encrypted else { return e.merging(fields) { a, _ in a } }
+    var aad = Data("blinkbell/v1".utf8)
+    var bell = BellWireEnvelope.uuid(bellHex)!.uuid
+    withUnsafeBytes(of: &bell) { aad.append(contentsOf: $0) }
+    aad.append(id)
+    var big = ts.bigEndian
+    withUnsafeBytes(of: &big) { aad.append(contentsOf: $0) }
+    let sealed = try ChaChaPoly.seal(try JSONSerialization.data(withJSONObject: fields), using: secret, authenticating: aad)
+    e["enc"] = true
+    e["ct"] = b64url(sealed.combined)
+    return e
+  }
+
+  private var secretString: String { secret.withUnsafeBytes { Data($0) }.base64EncodedString() }
+
+  func testEncryptedMetaReconnectsToTmuxPane() throws {
+    let e = try envelope(meta: ["source": "tmux-bell", "host": "build-01", "tmux": "work:1.0"])
+    let push = try BellWireEnvelope.decode(e, contentSecret: secretString)
+    XCTAssertEqual(push.reconnect, BellReconnect(host: "build-01", tmux: "work:1.0"))
+    XCTAssertEqual(push.reconnect?.sshCommand, "ssh -t build-01 -- tmux attach-session -t work:1.0")
+  }
+
+  func testHostWithoutTmuxOpensPlainSSH() throws {
+    let e = try envelope(meta: ["source": "ring", "host": "me@build-01"])
+    XCTAssertEqual(try BellWireEnvelope.decode(e, contentSecret: secretString).reconnect?.sshCommand, "ssh me@build-01")
+  }
+
+  func testCleartextMetaNeverReconnects() throws {
+    let e = try envelope(meta: ["source": "osc7501", "host": "build-01", "tmux": "work:1.0"], encrypted: false)
+    XCTAssertNil(try BellWireEnvelope.decode(e, contentSecret: nil).reconnect)
+  }
+
+  func testUnsafeValuesAreRefused() {
+    XCTAssertNil(BellReconnect(meta: ["host": "-oProxyCommand=evil"]))
+    XCTAssertNil(BellReconnect(meta: ["host": "build-01; rm -rf ~"]))
+    XCTAssertNil(BellReconnect(meta: ["host": ""]))
+    XCTAssertNil(BellReconnect(meta: nil))
+    // A tmux target that would need quoting is dropped; the host still connects.
+    XCTAssertEqual(BellReconnect(meta: ["host": "build-01", "tmux": "my session:1"]), BellReconnect(host: "build-01", tmux: nil))
+    XCTAssertEqual(BellReconnect(meta: ["host": "build-01", "tmux": "-t evil"])?.tmux, nil)
   }
 }

@@ -37,6 +37,8 @@ struct BellMockPush: Decodable {
   var stateVersion: Int64? = nil
   var preparedTitle: String? = nil
   var preparedBody: String? = nil
+  /// Set only for encrypted messages whose meta names a host.
+  var reconnect: BellReconnect? = nil
   let mock: Bool
   let bellID: UUID
   let messageID: UUID?
@@ -128,6 +130,49 @@ enum BellWireEnvelope {
     result.stateVersion = e["state_version"] as? Int64
     result.preparedTitle = title
     result.preparedBody = body
+    if e["enc"] as? Bool == true { result.reconnect = BellReconnect(meta: readable["meta"]) }
     return result
+  }
+}
+
+
+/// Where a tapped ring should take you: a host as Blink knows it and,
+/// optionally, a tmux target. `ring` puts both in its encrypted meta, under
+/// the same keys Wink uses for OSC 7501 rings ("host", "tmux").
+///
+/// Read only from encrypted messages: the content secret authenticates
+/// them, while cleartext meta can come from anyone holding the token. Both
+/// values become words of an ssh command, so they're limited to characters
+/// that need no quoting and can't start an option.
+struct BellReconnect: Equatable {
+  let host: String
+  let tmux: String?
+
+  init?(meta: Any?) {
+    guard let meta = meta as? [String: Any], let host = meta["host"] as? String,
+          Self.isPlainWord(host, extra: "@") else { return nil }
+    self.host = host
+    if let target = meta["tmux"] as? String, Self.isPlainWord(target, extra: ":") {
+      self.tmux = target
+    } else {
+      self.tmux = nil
+    }
+  }
+
+  init(host: String, tmux: String?) {
+    self.host = host
+    self.tmux = tmux
+  }
+
+  /// `ssh -t HOST -- tmux attach-session -t TARGET`, or `ssh HOST`.
+  var sshCommand: String {
+    guard let tmux = tmux else { return "ssh \(host)" }
+    return "ssh -t \(host) -- tmux attach-session -t \(tmux)"
+  }
+
+  static func isPlainWord(_ s: String, extra: String) -> Bool {
+    let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-" + extra)
+    return !s.isEmpty && s.utf8.count <= 128 && !s.hasPrefix("-") && !s.hasPrefix(".")
+      && s.unicodeScalars.allSatisfy { allowed.contains($0) }
   }
 }
