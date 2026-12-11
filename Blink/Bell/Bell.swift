@@ -43,6 +43,15 @@ struct Bell: Codable, Equatable {
 
   var senderValue: String { contentSecret.map { token + "." + $0 } ?? token }
 
+  /// Lines for `ring`'s ~/.config/blink-bell/env: the sender value plus the
+  /// Bell ID, which encryption needs. The first line alone is what Wink's
+  /// Add Bell from Clipboard reads. Nil for plaintext prototype Bells.
+  var ringSetup: String? {
+    guard contentSecret != nil else { return nil }
+    let hex = id.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    return "BLINK_BELL=\(senderValue)\nBLINK_BELL_ID=\(hex)\n"
+  }
+
   enum ReceiveLevel: String, Codable { case silent, loud }
 
   struct LocalBinding: Codable {

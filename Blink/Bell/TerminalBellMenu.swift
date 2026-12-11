@@ -92,6 +92,12 @@ extension TermController {
     })
 
     var elements: [UIMenuElement] = [copy, receive]
+    if let setup = bell?.ringSetup {
+      // ring needs the Bell ID to encrypt, and these Bells only accept encrypted rings.
+      elements.insert(UIAction(title: "Copy ring Setup", image: UIImage(systemName: "terminal")) { _ in
+        UIPasteboard.general.string = setup
+      }, at: 1)
+    }
     if let bell = bell {
       elements.append(UIAction(title: "Relay Status", image: UIImage(systemName: "network")) { [weak self] _ in
         self?.showBellToken(bell.senderValue, alertsAvailable: true)
