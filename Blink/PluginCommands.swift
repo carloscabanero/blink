@@ -136,7 +136,8 @@ final class PluginCommands {
 
 private func printUsage() {
   fputs("""
-    Usage: apps                       List installed apps and their commands
+    Usage: apps                       Open the Apps screen (install, update and open apps)
+           apps list                  List installed apps and their commands
            apps open <app> [args…]    Open an app in a new tab (by ID, name or command)
 
     """, thread_stdout)
@@ -146,6 +147,15 @@ private func printUsage() {
 public func apps_main(argc: Int32, argv: Argv) -> Int32 {
   var args = Array(argv.args(count: argc).dropFirst())
   guard let verb = args.first else {
+    let session = Unmanaged<MCPSession>.fromOpaque(thread_context).takeUnretainedValue()
+    DispatchQueue.main.async {
+      (session.device?.view?.window?.rootViewController as? SpaceController ?? PluginCommands.activeSpace)?.showAppsAction()
+    }
+    return 0
+  }
+  args.removeFirst()
+  switch verb {
+  case "list", "ls":
     let apps = PluginLibrary.all()
     if apps.isEmpty { fputs("No apps installed. Add some in Settings › Apps.\n", thread_stdout) }
     for package in apps {
@@ -154,15 +164,12 @@ public func apps_main(argc: Int32, argv: Argv) -> Int32 {
       fputs("\(package.manifest.name)  (\(package.manifest.version))  —  \(suffix)\n", thread_stdout)
     }
     return 0
-  }
-  args.removeFirst()
-  switch verb {
   case "open":
     var here = false
     if args.first == "--here" { here = true; args.removeFirst() }
     guard let query = args.first else { printUsage(); return 1 }
     guard let package = PluginLibrary.find(query) else {
-      fputs("apps: no app called “\(query)”. Run apps to list them.\n", thread_stderr)
+      fputs("apps: no app called “\(query)”. Run apps list to see them.\n", thread_stderr)
       return 1
     }
     return PluginCommands.open(package, command: "apps", args: Array(args.dropFirst()), here: here)

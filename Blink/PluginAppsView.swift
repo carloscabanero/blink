@@ -8,23 +8,88 @@ struct PluginAppsView: View {
   @State private var input = ""
   @State private var downloading = false
   @State private var notice: Notice?
+  @State private var featured: [Featured] = Self.cachedCatalog() ?? Self.fallback
+  @State private var catalogProblem: String?
 
   private static let root = PluginLibrary.root
   private static let installed = PluginLibrary.installed
   private static let bundled = PluginLibrary.bundled
 
-  /// Apps offered by default under Available until they're installed.
+  /// Apps offered under Available until they're installed.
   private struct Featured {
     let id, name, summary, repository: String
     /// Why Blink can't run it yet; nil when it can.
     let unavailable: String?
   }
 
-  private static let featured = [
-    Featured(id: "org.blink.database", name: "Database Workbench",
-             summary: "MySQL, MariaDB, PostgreSQL and SQLite client: browse, edit, run SQL, SSH through your hosts.",
+  /// The accepted apps: Wink's official catalog on GitHub, the same list Wink reads.
+  private static let catalogURL = URL(string: "https://raw.githubusercontent.com/myneid/wink/main/plugins/catalog.json")!
+  private static let catalogCacheKey = "plugin.catalog.v1"
+
+  /// One row of plugins/catalog.json. Wink installs the signed `url` snapshot;
+  /// iOS has no CMS verifier, so Blink installs from `repositoryURL` after review.
+  private struct CatalogEntry: Decodable {
+    let id, name, version: String
+    let repositoryURL: String?
+  }
+
+  /// The catalog has no descriptions; these fill in the ones we know.
+  private static let summaries = [
+    "org.blink.database": "MySQL, MariaDB, PostgreSQL and SQLite client: browse, edit, run SQL, SSH through your hosts.",
+    "org.blink.browser": "Web console app. Opens with the webconsole command.",
+    "org.blink.demo": "Example app showing the plugin API and storage.",
+    "org.blink.spotify": "Spotify player and library browser.",
+  ]
+
+  /// Catalog apps this build can't run, and why.
+  private static let unsupported: [String: String] = [:]
+
+  /// Shown when the catalog has never loaded (first launch offline).
+  private static let fallback = [
+    Featured(id: "org.blink.database", name: "Database Workbench", summary: summaries["org.blink.database"]!,
              repository: "https://github.com/myneid/wink-database", unavailable: nil),
   ]
+
+  private static func parseCatalog(_ data: Data) throws -> [Featured] {
+    let entries = try JSONDecoder().decode([CatalogEntry].self, from: data)
+    let idPattern = #"^[a-z][a-z0-9]*(\.[a-z0-9][a-z0-9-]*)+$"#
+    guard entries.count <= 512, Set(entries.map(\.id)).count == entries.count,
+          entries.allSatisfy({ $0.id != "org.blink.apps" && $0.id.range(of: idPattern, options: .regularExpression) != nil
+                               && !$0.name.isEmpty && $0.name.count <= 100 }) else {
+      throw PluginPackage.Failure.invalid("Invalid app catalog")
+    }
+    return entries.map { entry in
+      let repository = entry.repositoryURL.flatMap { (try? GitHubPluginSource($0)) != nil ? $0 : nil } ?? ""
+      let summary = (summaries[entry.id] ?? "Version \(entry.version)")
+      return Featured(id: entry.id, name: entry.name, summary: summary, repository: repository,
+                      unavailable: unsupported[entry.id] ?? (repository.isEmpty ? "No GitHub source listed in the catalog." : nil))
+    }
+    .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+  }
+
+  private static func cachedCatalog() -> [Featured]? {
+    UserDefaults.standard.data(forKey: catalogCacheKey).flatMap { try? parseCatalog($0) }
+  }
+
+  /// Never blocks opening installed apps; on failure the last good catalog stays.
+  private func loadCatalog() {
+    Task {
+      do {
+        var request = URLRequest(url: Self.catalogURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.setValue("Blink-Plugin-Installer/1", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url?.host == "raw.githubusercontent.com",
+              data.count <= 256 * 1024 else {
+          throw PluginPackage.Failure.invalid("HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
+        }
+        featured = try Self.parseCatalog(data)
+        UserDefaults.standard.set(data, forKey: Self.catalogCacheKey)
+        catalogProblem = nil
+      } catch {
+        catalogProblem = "Couldn't refresh the app catalog from GitHub (\(error.localizedDescription))."
+      }
+    }
+  }
 
   var body: some View {
     List {
@@ -59,9 +124,10 @@ struct PluginAppsView: View {
           }
         }
       }
-      let available = Self.featured.filter { item in !packages.contains { $0.manifest.id == item.id } }
-      if !available.isEmpty {
-        Section(header: Text("Available"), footer: Text("Apps are downloaded from GitHub for review before anything is installed.")) {
+      let available = featured.filter { item in !packages.contains { $0.manifest.id == item.id } }
+      if !available.isEmpty || catalogProblem != nil {
+        Section(header: Text("Available"),
+                footer: Text((catalogProblem.map { $0 + " " } ?? "") + "From Wink's app catalog. Apps are downloaded from GitHub for review before anything is installed.")) {
           ForEach(available, id: \.id) { item in
             Button {
               download(item.repository)
@@ -70,7 +136,7 @@ struct PluginAppsView: View {
                 HStack {
                   Text(item.name)
                   Spacer()
-                  Text(item.unavailable == nil ? "Install…" : "Wink only").font(.caption).foregroundColor(.secondary)
+                  Text(item.unavailable == nil ? "Install…" : "Unavailable").font(.caption).foregroundColor(.secondary)
                 }
                 Text(item.unavailable ?? item.summary).font(.caption).foregroundColor(.secondary)
               }
@@ -81,7 +147,7 @@ struct PluginAppsView: View {
       }
     }
     .navigationTitle("Apps")
-    .onAppear(perform: reload)
+    .onAppear { reload(); loadCatalog() }
     .alert("Install from GitHub", isPresented: $showingURL) {
       TextField("https://github.com/owner/repo", text: $input)
         .textInputAutocapitalization(.never)

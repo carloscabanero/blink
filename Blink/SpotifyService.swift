@@ -72,7 +72,7 @@ import Security
         if http.statusCode == 401 { credentials["expires_at"] = 0 }
         throw failure("Spotify HTTP \(http.statusCode). \(http.statusCode == 403 ? "Check account approval, scopes and Premium eligibility." : http.statusCode == 429 ? "Rate limited; retry after \(http.value(forHTTPHeaderField: "Retry-After") ?? "a few") seconds." : "Open Spotify on a device, or reconnect your account.")")
       }
-      return data.isEmpty ? NSNull() : try JSONSerialization.jsonObject(with: data)
+      return try Self.commandResult(data, verb: verb, path: path)
     case "spotify.artwork":
       guard let raw = args["url"] as? String, let url = URL(string: raw), url.scheme == "https", url.host == "i.scdn.co", url.user == nil, url.password == nil, url.port == nil else { throw failure("Invalid artwork URL") }
       let (data, response) = try await session.data(from: url)
@@ -80,6 +80,13 @@ import Security
       return "data:\(http.mimeType!);base64," + data.base64EncodedString()
     default: throw failure("Unsupported Spotify method")
     }
+  }
+  /// Playback writes (play, pause, next…) acknowledge via HTTP status; Spotify may send a
+  /// non-JSON body with them, which must not turn a successful command into an error.
+  static func commandResult(_ data: Data, verb: String, path: String) throws -> Any {
+    if verb != "GET" || data.isEmpty { return NSNull() }
+    do { return try JSONSerialization.jsonObject(with: data) }
+    catch { throw PluginPackage.Failure.invalid("Spotify returned unreadable data for GET " + path) }
   }
   static func allowed(path: String, verb: String) -> Bool {
     let reads = ["/me", "/me/player", "/me/player/devices", "/me/player/queue", "/me/tracks", "/me/playlists", "/search"]

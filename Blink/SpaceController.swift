@@ -1037,6 +1037,11 @@ extension SpaceController {
     showSettingsScreen(appsOnly: false)
   }
 
+  /// The Apps screen, as the `apps` command opens it.
+  func showAppsAction() {
+    showSettingsScreen(appsOnly: true)
+  }
+
   private func showSettingsScreen(appsOnly: Bool) {
     if let shadowWindow = ShadowWindow.shared,
       view.window == shadowWindow {

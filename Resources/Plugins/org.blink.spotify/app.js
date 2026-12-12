@@ -46,6 +46,7 @@ async function devices() {
   $('devices').value = selectedDevice || active || '';
   if ($('devices').selectedIndex < 0) $('devices').selectedIndex = 0;
   selectedDevice = $('devices').selectedIndex < 0 ? null : $('devices').value;
+  if (!$('devices').options.length) $('status').textContent = 'No Spotify device is available. Tap Open Spotify app (it plays on this iPad), then come back here.';
 }
 function button(text, action) { const b = document.createElement('button'); b.textContent = text; b.onclick = () => run(action); return b; }
 function navigate(next, title, item = null) {
@@ -131,5 +132,7 @@ document.addEventListener('keydown', event => {
   if (actions[event.key]) { event.preventDefault(); $(actions[event.key]).click(); }
   if (event.key === '/') { event.preventDefault(); $('query').focus(); }
 });
+// Back from the Spotify app: it is a Connect device again, so list it.
+document.addEventListener('visibilitychange', () => { if (connected && !document.hidden) run(async () => { await devices(); await refresh(); }); });
 setInterval(() => { if (connected && !document.hidden) run(refresh); }, 10000);
 run(async () => { const info = await blink.host.info(); if (!info.capabilities.includes('spotify')) throw new Error('This host does not provide the Spotify capability. Use the bundled Spotify app.'); session((await api.status()).connected); if (connected) { await devices(); await refresh(); } });
